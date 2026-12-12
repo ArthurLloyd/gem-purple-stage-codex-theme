@@ -1,23 +1,14 @@
 #!/usr/bin/env -S npx tsx
 
 import { pathToFileURL } from 'node:url';
-import { isAppTarget, targetsAt } from './injection-session.ts';
+import { CdpClient, checkedSocket, evaluate, isAppTarget, targetsAt, type Target } from './injection-session.ts';
 
 import {
   decodePng,
   judgeSamples,
-  textSamplerSource,
   type ReadabilityResult,
   type TextSample,
 } from './readability.ts';
-
-interface Target {
-  id: string;
-  title: string;
-  type: string;
-  url: string;
-  webSocketDebuggerUrl: string;
-}
 
 interface RawSample {
   text: string;
@@ -122,15 +113,17 @@ export function evaluateSamples(raw: RawSample[]): ContrastSample[] {
   return results.sort((a, b) => a.ratio - b.ratio);
 }
 
-const samplerSource = `(() => {
+// Measure the same anonymous nodes for both the CSS and screenshot passes.
+export const contrastProbeSource = `(() => {
   const isVisible = (el) => {
     const rect = el.getBoundingClientRect();
     if (rect.width < 5 || rect.height < 5) return false;
-    if (rect.bottom < 0 || rect.top > innerHeight) return false;
+    if (rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) return false;
+    if (el.closest('[inert]') || !el.checkVisibility({opacityProperty:true,visibilityProperty:true,contentVisibilityAuto:true})) return false;
     const style = getComputedStyle(el);
     return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0.15;
   };
-  const hasOwnText = (el) => [...el.childNodes].some((node) => node.nodeType === 3 && node.textContent.trim().length > 1);
+  const hasOwnText = (el) => [...el.childNodes].some((node) => node.nodeType === 3 && node.textContent.trim());
   const describe = (el) => {
     const parts = [];
     let node = el;
@@ -144,11 +137,14 @@ const samplerSource = `(() => {
     return parts.join(' > ');
   };
   const samples = [];
-  const elements = document.querySelectorAll('main *, aside *, header *, [role="menu"] *, [role="dialog"] *, [class*="_suggestionMenu_"] *');
+  const scope = ':is(main,aside,header,[role="menu"],[role="dialog"],[role="listbox"],[role="tooltip"],[data-radix-popper-content-wrapper],[class*="_suggestionMenu_"],[class^="suggestionMenu-"])';
+  const elements = document.querySelectorAll(scope + ',' + scope + ' *');
   for (const el of elements) {
     if (samples.length >= 500) break;
-    if (!hasOwnText(el) || !isVisible(el)) continue;
+    const placeholder = el.matches('input[placeholder]:placeholder-shown,textarea[placeholder]:placeholder-shown');
+    if ((!placeholder && !hasOwnText(el)) || !isVisible(el)) continue;
     const style = getComputedStyle(el);
+    const foreground = placeholder ? getComputedStyle(el, '::placeholder') : style;
     const stack = [];
     let image = false;
     let node = el;
@@ -171,16 +167,18 @@ const samplerSource = `(() => {
       }
       node = node.parentElement;
     }
+    const {x,y,width,height} = el.getBoundingClientRect();
     samples.push({
-      text: [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join(' ').slice(0, 40),
-      path: describe(el),
-      color: style.color,
+      text: '',
+      path: describe(el) + (placeholder ? '::placeholder' : ''),
+      color: foreground.color,
       stack,
       image,
-      size: parseFloat(style.fontSize) || 0,
+      size: parseFloat(foreground.fontSize) || 0,
+      rect: {x,y,width,height},
     });
   }
-  return JSON.stringify(samples);
+  return { samples, viewportWidth: innerWidth };
 })()`;
 
 async function locateTargets(preferredPort: number): Promise<{ port: number; targets: Target[] } | undefined> {
@@ -191,57 +189,18 @@ async function locateTargets(preferredPort: number): Promise<{ port: number; tar
   return undefined;
 }
 
-class CdpSocket {
-  private nextId = 1;
-
-  private constructor(private socket: WebSocket, private pending = new Map<number, { resolve: (value: any) => void; reject: (reason: Error) => void }>()) {
-    socket.onmessage = (event) => {
-      const message = JSON.parse(String(event.data));
-      if (!message.id) return;
-      const waiter = this.pending.get(message.id);
-      if (!waiter) return;
-      this.pending.delete(message.id);
-      if (message.error) waiter.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
-      else waiter.resolve(message.result ?? {});
-    };
-  }
-
-  static async connect(url: string): Promise<CdpSocket> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      socket.onopen = () => resolve();
-      socket.onerror = () => reject(new Error('Cannot connect to the Codex renderer'));
-    });
-    return new CdpSocket(socket);
-  }
-
-  call(method: string, params: Record<string, unknown> = {}): Promise<any> {
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.socket.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  close(): void {
-    this.socket.close();
-  }
-}
-
-async function sampleTarget(target: Target): Promise<{ raw: RawSample[]; pixel: ReadabilityResult[] }> {
-  const client = await CdpSocket.connect(target.webSocketDebuggerUrl);
+async function sampleTarget(target: Target, port: number): Promise<{ raw: RawSample[]; pixel: ReadabilityResult[] }> {
+  const client = await CdpClient.connect(checkedSocket(target, port));
   try {
-    const styled = await client.call('Runtime.evaluate', { expression: samplerSource, returnByValue: true });
-    const raw = JSON.parse(styled.result.value) as RawSample[];
+    const {samples:raw, viewportWidth}: {samples: (RawSample & TextSample)[]; viewportWidth: number} =
+      await evaluate(client, contrastProbeSource);
     // Pixel pass: screenshot-based measurement judges text over artwork and
     // transparent layers that computed-style composition cannot verify.
     let pixel: ReadabilityResult[] = [];
     try {
-      const sampled = await client.call('Runtime.evaluate', { expression: textSamplerSource, returnByValue: true });
-      const parsed = JSON.parse(sampled.result.value) as { samples: TextSample[]; viewportWidth: number };
       const shot = await client.call('Page.captureScreenshot', { format: 'png' });
       const image = decodePng(Buffer.from(shot.data, 'base64'));
-      pixel = judgeSamples(image, parsed.samples.filter((sample) => sample.size >= 9), parsed.viewportWidth);
+      pixel = judgeSamples(image, raw.filter((sample) => sample.size >= 9), viewportWidth);
     } catch { /* pixel pass is best-effort; the style pass still runs */ }
     return { raw, pixel };
   } finally {
@@ -267,17 +226,21 @@ async function main(): Promise<void> {
   const pages: Array<{
     targetId: string;
     sampled: number;
+    verifiedCount: number;
+    pixelSampled: number;
     failures: ContrastSample[];
     warnings: ContrastSample[];
     pixelFailures: ReadabilityResult[];
   }> = [];
   for (const target of found.targets) {
-    const { raw, pixel } = await sampleTarget(target);
+    const { raw, pixel } = await sampleTarget(target, found.port);
     const samples = evaluateSamples(raw);
     const verified = samples.filter((sample) => sample.verified);
     pages.push({
       targetId: target.id,
       sampled: samples.length,
+      verifiedCount: verified.length,
+      pixelSampled: pixel.length,
       failures: verified.filter((sample) => sample.ratio < failRatio),
       warnings: verified.filter((sample) => sample.ratio >= failRatio && sample.ratio < warnRatio),
       pixelFailures: pixel.filter((result) => result.ratio < failRatio),
@@ -285,13 +248,16 @@ async function main(): Promise<void> {
   }
 
   const failed = pages.some((page) => page.failures.length > 0 || page.pixelFailures.length >= 2);
+  const incomplete = pages.some(page => !page.verifiedCount && !page.pixelSampled);
   console.log(JSON.stringify({
-    status: failed ? 'fail' : 'pass',
+    status: failed ? 'fail' : incomplete ? 'incomplete' : 'pass',
     thresholds: { fail: `< ${failRatio}:1`, warn: `< ${warnRatio}:1` },
     note: 'failures come from computed-style composition over verified opaque backdrops; pixelFailures come from the real screenshot pixels and also catch text over artwork.',
     pages: pages.map((page) => ({
       targetId: page.targetId,
       sampled: page.sampled,
+      verifiedCount: page.verifiedCount,
+      pixelSampled: page.pixelSampled,
       failureCount: page.failures.length,
       failures: page.failures.slice(0, 12),
       warningCount: page.warnings.length,
@@ -300,7 +266,7 @@ async function main(): Promise<void> {
       pixelFailures: page.pixelFailures.slice(0, 12),
     })),
   }, null, 2));
-  if (failed) process.exitCode = 1;
+  if (failed || incomplete) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

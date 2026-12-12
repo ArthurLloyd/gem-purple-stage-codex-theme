@@ -1,7 +1,7 @@
 #!/usr/bin/env -S npx tsx
 
 import { createHash, randomUUID } from 'node:crypto';
-import { CdpClient, TargetSessions, probeSource, isInstalled, isAppTarget, isAvatarOverlayTarget, evaluate, checkedSocket, targetsAt } from './injection-session.ts';
+import { CdpClient, TargetSessions, activeLayout, probeSource, isInstalled, isAppTarget, isAvatarOverlayTarget, evaluate, checkedSocket, targetsAt } from './injection-session.ts';
 import { closeSync, openSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -316,7 +316,7 @@ export async function inlineLocalAssets(css: string, themeDir: string): Promise<
 
 export function runtimeRevision(css: string): string {
   // DOM adapters must be refreshed even when the generated CSS is unchanged.
-  return createHash('sha256').update(runtimeSource.toString()).update(installSidebarPeek.toString()).update(css).digest('hex');
+  return createHash('sha256').update(runtimeSource.toString()).update(activeLayout.toString()).update(installSidebarPeek.toString()).update(css).digest('hex');
 }
 
 export function runtimeSource(themeId: string, backgroundScope: string, css: string): string {
@@ -331,6 +331,7 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
     const clear = () => {
       const previous = globalThis[key];
       previous?.sidebarPeek?.dispose();
+      previous?.disposeDirectories?.();
       if (previous?.pendingInstall) document.removeEventListener('DOMContentLoaded', previous.pendingInstall);
       if (previous?.observer) previous.observer.disconnect();
       if (previous?.layoutObserver) previous.layoutObserver.disconnect();
@@ -354,12 +355,16 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
       document.querySelectorAll('[data-gem-v31-home-heading],[data-gem-v31-home-composer],[data-gem-v31-polaroid-hidden]').forEach((node) => {
         node.removeAttribute('data-gem-v31-home-heading'); node.removeAttribute('data-gem-v31-home-composer'); node.removeAttribute('data-gem-v31-polaroid-hidden');
       });
-      document.querySelectorAll('main').forEach((node) => node.style.removeProperty('--gem-v31-home-cards-bottom'));
+      document.querySelectorAll('main').forEach((node) => {
+        node.style.removeProperty('--gem-v31-home-cards-bottom');
+        node.removeAttribute('data-gem-v31-photo-gutter');
+      });
       document.querySelectorAll('[data-gem-v31-home-intro],[data-gem-v31-animated-headline]').forEach((node) => {
         node.removeAttribute('data-gem-v31-home-intro'); node.removeAttribute('data-gem-v31-animated-headline');
         node.style.removeProperty('--gem-v31-headline-height');
       });
-      document.querySelectorAll('[data-thread-scroll-footer="true"]').forEach((node) => {
+      document.querySelectorAll('[data-thread-scroll-footer="true"],[data-gem-v31-footer-anchored],.thread-scroll-container > :has(> [data-thread-scroll-footer="true"])').forEach((node) => {
+        node.removeAttribute('data-gem-v31-footer-anchored');
         node.style.removeProperty('--gem-v31-scroll-offset');
         node.style.removeProperty('--gem-v31-footer-left');
         node.style.removeProperty('--gem-v31-footer-width');
@@ -403,41 +408,78 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
         }
         return node.parentElement ? node : undefined;
       };
-      const enhanceV3 = (main, page) => {
+      // A terminal can be moved, reused or unmounted independently of main.
+      // Only hide a native directory panel when its toggle is ready.
+      const directories = new Map();
+      const syncDirectories = () => {
+        for (const [terminal, entry] of directories) {
+          if (!terminal.isConnected || !terminal.matches('[data-codex-terminal="true"]') ||
+              entry.toggle.parentElement !== terminal || !terminal.contains(entry.group) ||
+              entry.group.parentElement !== entry.panel) {
+            entry.dispose();
+            directories.delete(terminal);
+          }
+        }
+        for (const terminal of document.querySelectorAll('[data-codex-terminal="true"]')) {
+          if (directories.has(terminal)) continue;
+          const group = terminal.querySelector('.pointer-events-auto > [role="group"]:is([aria-label="终端源目录"],[aria-label="Terminal source directory" i])');
+          if (!group) continue;
+          const panel = group.parentElement;
+          const english = group.ariaLabel !== '终端源目录';
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'gem-v31-directory-toggle gem-v31-owned';
+          toggle.textContent = english ? 'Directory' : '目录';
+          const setOpen = open => {
+            terminal.classList.toggle('gem-v31-directory-open', open);
+            toggle.setAttribute('aria-expanded', String(open));
+            toggle.setAttribute('aria-label', english ? (open ? 'Hide terminal source directory' : 'Show terminal source directory') :
+              (open ? '隐藏终端源目录' : '显示终端源目录'));
+          };
+          toggle.addEventListener('click', event => {
+            const open = toggle.ariaExpanded !== 'true';
+            setOpen(open);
+            if (open && !event.detail) {
+              group.querySelector('button:enabled, a[href], input:enabled, [tabindex="0"]')?.focus({preventScroll:true});
+            }
+          });
+          const escape = event => {
+            if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing ||
+                toggle.ariaExpanded !== 'true' || !(group.contains(event.target) || event.target === toggle)) return;
+            if (event.target.closest('[role="menu"],[role="dialog"],[role="listbox"]')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen(false);
+            toggle.focus({preventScroll:true});
+          };
+          terminal.addEventListener('keydown', escape);
+          setOpen(false);
+          terminal.append(toggle);
+          panel.toggleAttribute('data-gem-v31-directory-panel', true);
+          directories.set(terminal, {group, panel, toggle, dispose() {
+            terminal.removeEventListener('keydown', escape);
+            terminal.classList.remove('gem-v31-directory-open');
+            panel.removeAttribute('data-gem-v31-directory-panel');
+            toggle.remove();
+          }});
+        }
+      };
+      const activeLayout = ${activeLayout.toString()};
+      const visibleComposer = root => [...root.querySelectorAll('.composer-surface-chrome')].find(node =>
+        node.getBoundingClientRect().width > 0 && getComputedStyle(node).visibility !== 'hidden');
+      const enhanceV3 = (main, page, composer, layout) => {
         const isV31 = config.themeId === 'gem-purple-stage-v3-1';
         if (config.themeId !== 'gem-purple-stage-v3' && !isV31) return;
         if (isV31) {
-          document.querySelectorAll('[data-codex-terminal="true"]').forEach((terminal) => {
-            const directory = terminal.querySelector('[role="group"][aria-label="终端源目录"]');
-            if (!directory || terminal.querySelector(':scope > .gem-v31-directory-toggle')) return;
-            const toggle = document.createElement('button');
-            toggle.type = 'button';
-            toggle.className = 'gem-v31-directory-toggle gem-v31-owned';
-            toggle.textContent = '目录';
-            toggle.setAttribute('aria-label', '显示终端源目录');
-            toggle.setAttribute('aria-expanded', 'false');
-            toggle.addEventListener('click', () => {
-              const open = terminal.classList.toggle('gem-v31-directory-open');
-              toggle.setAttribute('aria-expanded', String(open));
-              toggle.setAttribute('aria-label', open ? '隐藏终端源目录' : '显示终端源目录');
-            });
-            toggle.addEventListener('keydown', (event) => {
-              if (event.key === 'Escape') {
-                terminal.classList.remove('gem-v31-directory-open');
-                toggle.setAttribute('aria-expanded', 'false');
-                toggle.setAttribute('aria-label', '显示终端源目录');
-              }
-            });
-            terminal.append(toggle);
-          });
           const nav = [...document.querySelectorAll('aside.app-shell-left-panel button.sidebar-item')];
           const marks = [
-            ['新对话', '<path d="M1 8h2m2-3v6m3-9v12m3-9v6m2-4h2"/>'],
+            ['新聊天', '<path d="M1 8h2m2-3v6m3-9v12m3-9v6m2-4h2"/>'],
             ['插件', '<path d="M6 12V4l8-2v8"/><circle cx="4" cy="13" r="2"/><circle cx="12" cy="11" r="2"/>'],
             ['探索', '<path d="m8 1 1.6 5.4L15 8l-5.4 1.6L8 15l-1.6-5.4L1 8l5.4-1.6L8 1Z"/>']
           ];
           for (const [label, shape] of marks) {
-            const button = nav.find((node) => node.textContent?.trim() === label);
+            const button = nav.find((node) => node.textContent?.trim() === label ||
+              (label === '新聊天' && node.textContent?.trim() === '新对话'));
             if (!button || button.querySelector(':scope > .gem-v31-nav-mark')) continue;
             const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
             svg.classList.add('gem-v31-nav-mark', 'gem-v31-owned');
@@ -458,7 +500,6 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
           main.removeAttribute('data-gem-v31-home-browser');
           main.removeAttribute('data-gem-v31-browser-expanded');
         }
-        const composer = main.querySelector('.composer-surface-chrome');
         if (page === 'home') {
           if (isV31 && !main.querySelector('.gem-v31-portrait')) {
             const portrait = document.createElement('div');
@@ -466,7 +507,7 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
             portrait.setAttribute('aria-hidden', 'true');
             main.append(portrait);
           }
-          const home = main.querySelector('[class~="group/home-composer-layout"]');
+          const home = layout;
           const heading = home?.querySelector('.heading-xl');
           // ChatGPT animates a visible headline over an inert sizing copy.
           // Keep decorations outside that anchor so its bottom stays on the title.
@@ -476,17 +517,22 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
           const intro = headline?.parentElement;
           const headingSlot = home && homeSlot(home, heading, composer);
           const composerSlot = home && homeSlot(home, composer, heading);
-          const customHome = !home?.querySelector('[data-expanded-composer],[data-homepage-takeover],[data-home-inline-preview]');
+          const expanded = home?.querySelector('[data-expanded-composer],[data-composer-expanded]:not([data-composer-expanded="false"])');
+          const customHome = !expanded && !home?.querySelector('[data-homepage-takeover],[data-home-inline-preview]');
           const shell = composer?.closest('[class*="thread-content-max-width"]');
           // Image templates and nested suggestions expand inside the composer
           // shell without the native takeover attributes. Bound that content
           // separately so the bottom-anchored Home shell cannot grow offscreen.
-          const gallery = shell?.querySelector('[role="tabpanel"]');
-          const nestedSuggestions = home?.querySelector('[class~="group/home-suggestions-header"]');
+          // Inactive tabs can stay mounted. Don't mistake the options we
+          // temporarily hide for the expanded editor for an inactive tab.
+          const activeOption = node => !node.closest('[hidden],[inert],[aria-hidden="true"],[data-state="inactive"]') &&
+            (node.getBoundingClientRect().width > 0 || (expanded && node.closest('[data-gem-v31-browser-scroll]')));
+          const gallery = shell && [...shell.querySelectorAll('[role="tabpanel"]')].find(activeOption);
+          const nestedSuggestions = home && [...home.querySelectorAll('[class~="group/home-suggestions-header"]')].find(activeOption);
           const browser = isV31 && !home?.querySelector('[data-homepage-takeover],[data-home-inline-preview]') && shell && (gallery || nestedSuggestions);
           if (browser) main.dataset.gemV31HomeBrowser = gallery ? 'gallery' : 'suggestions';
           else main.removeAttribute('data-gem-v31-home-browser');
-          if (browser && home.querySelector('[data-expanded-composer]')) main.dataset.gemV31BrowserExpanded = 'true';
+          if (browser && expanded) main.dataset.gemV31BrowserExpanded = 'true';
           else main.removeAttribute('data-gem-v31-browser-expanded');
           if (isV31) home?.querySelectorAll('[class~="group/home-suggestion-list-item"]').forEach(row => {
             row.parentElement.dataset.gemV31SuggestionList = 'true';
@@ -519,17 +565,19 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
               back.className = 'gem-v31-browser-back gem-v31-owned';
               back.textContent = '← 返回首页选项';
               back.addEventListener('click', () => {
-                const currentComposer = shell.querySelector('.composer-surface-chrome');
-                currentComposer?.querySelector('button[data-composer-expand-toggle][data-expanded-composer]')?.click();
-                const remove = currentComposer?.querySelector('[data-composer-footer-responsive] button[aria-label^="移除 "]');
+                const currentComposer = visibleComposer(shell);
+                currentComposer?.querySelector('button[data-composer-expand-toggle][data-expanded-composer], [data-composer-expanded]:not([data-composer-expanded="false"]) button[data-composer-expand-toggle]')?.click();
+                // Files, references and modes all have a "Remove …" label.
+                // Only activate a known image mode chip inside the gallery.
+                const current = visibleComposer(shell);
+                const remove = main.dataset.gemV31HomeBrowser === 'gallery' && current &&
+                  [...current.querySelectorAll('[data-composer-footer-responsive] button[aria-label]')].find(button =>
+                    /^(移除 (创建图片|生成图片|创建图像)|Remove (create image|create an image|image generation))$/i.test(button.ariaLabel) &&
+                    !button.closest('[data-composer-attachments],[data-attachment]') && button.getBoundingClientRect().width > 0);
                 if (remove) remove.click();
-                else {
-                  // Use the app's existing Escape handling to leave a nested
-                  // suggestion, preserving the draft and native routing.
-                  const editor = currentComposer?.querySelector('[contenteditable="true"]');
-                  editor?.focus({preventScroll:true});
-                  editor?.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',code:'Escape',bubbles:true}));
-                }
+                const editor = visibleComposer(shell)?.querySelector('[contenteditable="true"]');
+                editor?.focus({preventScroll:true});
+                if (!remove) editor?.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
               });
               shell.prepend(back);
             }
@@ -552,11 +600,9 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
               if (headline.style.getPropertyValue('--gem-v31-headline-height') !== height) headline.style.setProperty('--gem-v31-headline-height', height);
             }
           }
-          const title = !animatedHeadline && heading?.querySelector('span');
-          if (title && !title.hasAttribute('data-gem-v3-original-text')) {
-            title.setAttribute('data-gem-v3-original-text', title.textContent || '');
-            title.textContent = '今天想一起创造什么？';
-          }
+          // The native greeting can contain a live project selector and several
+          // translated fragments. Never replace React's text nodes or links.
+          if (!customHome) main.querySelectorAll('.gem-v3-brand,.gem-v3-tagline,.gem-v3-cards,.gem-v31-home-polaroid').forEach(node => node.remove());
           if (headline && customHome && !home.querySelector('.gem-v3-brand')) {
             const brand = document.createElement('div');
             brand.className = 'gem-v3-brand gem-v3-owned';
@@ -580,10 +626,10 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
           const previousCards = main.querySelector('.gem-v3-cards');
           // Work shares Codex's editor marker. The visible shell mode, rather
           // than that shared editor, determines which shortcut prompts to use.
-          const mode = [...document.querySelectorAll('button[aria-label^="切换模式"]')].find(node => node.getBoundingClientRect().width);
-          const homeMode = main.getBoundingClientRect().width && mode ?
-            (mode.textContent.trim() === 'Codex' ? 'code' : 'chat') :
-            previousCards?.dataset.composerMode || (composer?.querySelector('[data-codex-composer]') ? 'code' : 'chat');
+          const mode = [...document.querySelectorAll('button[aria-label^="切换模式"],button[aria-label^="Switch mode"]')].find(node => node.getBoundingClientRect().width);
+          const homeMode = mode ? (mode.textContent.trim() === 'Codex' ? 'code' : 'chat') :
+            composer?.closest('[data-chatgpt-composer]') ? 'chat' :
+            composer?.querySelector('[data-codex-composer]') ? 'code' : previousCards?.dataset.composerMode || 'chat';
           if (previousCards && previousCards.dataset.composerMode !== homeMode) previousCards.remove();
           if (home && customHome && !main.querySelector('.gem-v3-cards')) {
             const cards = document.createElement('div');
@@ -624,48 +670,90 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
               const hint = document.createElement('small'); hint.textContent = subtitle;
               button.append(symbol,name,hint);
               button.addEventListener('click', () => {
-                const editor = main.querySelector('.composer-surface-chrome [contenteditable="true"]');
-                if (!editor) return;
-                editor.focus();
-                document.execCommand('insertText', false, prompt);
+                const current = activeLayout(main);
+                if (current.page !== 'home') return;
+                const editor = visibleComposer(current.node)?.querySelector('[contenteditable="true"]');
+                if (!editor || !editor.getBoundingClientRect().width || editor.closest('[inert]')) return;
+                editor.focus({preventScroll:true});
+                if (document.activeElement === editor) document.execCommand('insertText', false, prompt);
               });
               cards.append(button);
             }
             main.append(cards);
           }
-          if (shell) {
+          if (shell && (customHome || browser)) {
             if (!shell.classList.contains('gem-v3-composer-shell')) shell.classList.add('gem-v3-composer-shell');
-            if (isV31) {
+            if (isV31 && customHome) {
               polaroid(main);
               const photo = main.querySelector(':scope > .gem-v3-polaroid');
               if (photo && !photo.classList.contains('gem-v31-home-polaroid')) photo.classList.add('gem-v31-home-polaroid');
-            } else {
+            } else if (!isV31) {
               polaroid(shell);
             }
-          }
+          } else if (shell?.classList.contains('gem-v3-composer-shell')) shell.classList.remove('gem-v3-composer-shell');
         } else if (page === 'conversation' && composer?.parentElement) {
           const shell = composer.parentElement;
           if (!shell.classList.contains('gem-v3-conversation-composer-shell')) shell.classList.add('gem-v3-conversation-composer-shell');
           polaroid(shell);
         }
       };
+      // Cached conversations can share a main pane. Never position an
+      // unmeasured footer relative to the full window (including the sidebar).
+      const anchorFooter = (scroller) => {
+        const footer = scroller.querySelector(':scope > [data-thread-scroll-footer="true"], :scope > :has(> [data-thread-scroll-footer="true"])');
+        if (!footer) return;
+        const rect = scroller.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          footer.removeAttribute('data-gem-v31-footer-anchored');
+          return;
+        }
+        // Anchor the transcript-shift wrapper on newer clients and the
+        // footer itself on older ones. Neither needs a scroll listener.
+        const pixel = (value) => Math.round(value * 100) / 100 + 'px';
+        const geometry = {
+          '--gem-v31-footer-left': pixel(rect.left),
+          '--gem-v31-footer-width': pixel(rect.width),
+          '--gem-v31-footer-bottom': pixel(window.innerHeight - rect.bottom)
+        };
+        for (const [name, value] of Object.entries(geometry)) {
+          if (footer.style.getPropertyValue(name) !== value) footer.style.setProperty(name, value);
+        }
+        footer.toggleAttribute('data-gem-v31-footer-anchored', true);
+      };
       const classifyMain = (main, observed) => {
         if (!main.classList.contains('main-surface')) { main.classList.add('main-surface'); main.dataset.codexthemesOwnedMain = 'true'; }
         main.querySelectorAll('[data-composer-surface-variant],[class*="_ComposerLayoutRoot_"]').forEach((node) => {
           if (!node.classList.contains('composer-surface-chrome')) { node.classList.add('composer-surface-chrome'); node.dataset.codexthemesOwnedComposer = 'true'; }
         });
-        const hasHomeLayout = Boolean(main.querySelector('[class~="group/home-composer-layout"]'));
-        const hasThreadLayout = Boolean(main.querySelector('[class~="group/thread-scroll-layout"]'));
-        main.dataset.codexthemesPage = hasHomeLayout ? 'home' : hasThreadLayout ? 'conversation' : 'system';
+        const {node:layout, page} = activeLayout(main);
+        main.dataset.codexthemesPage = page;
+        const composer = page === 'home' ? visibleComposer(layout) : visibleComposer(main);
         if (config.themeId === 'gem-purple-stage-v3-1') {
-          const workspace = main.closest('[data-app-shell], [class*="_AppShell_"], [class*="_AppShellRoot_"]') || main.parentElement;
-          const panel = workspace?.querySelector('[data-app-shell-pane-frame="true"]')
-            || workspace?.querySelector('[data-app-shell-tab-panel-controller="right"]');
+          // A workspace may contain several cached pages. Prefer this page's
+          // own main pane, even when the right pane has no active tab yet.
+          const pane = layout?.closest('[data-app-shell-main-pane]') || main.querySelector('[data-app-shell-main-pane]');
+          const workspace = main.closest('[data-app-shell-page-surface], [data-app-shell], [class*="_AppShell_"], [class*="_AppShellRoot_"]') || main.parentElement;
+          const panel = workspace?.querySelector('[data-app-shell-pane-frame="true"],[data-app-shell-tab-panel-controller="right"]');
           const mainRect = main.getBoundingClientRect();
+          if (main.dataset.codexthemesPage === 'conversation') {
+            for (const thread of main.querySelectorAll('.thread-scroll-container')) {
+              observed.add(thread);
+              anchorFooter(thread);
+            }
+          }
+          const homeShell = main.dataset.codexthemesPage === 'home'
+            ? composer?.closest('[class*="thread-content-max-width"]') : null;
+          [main, pane, panel, homeShell].filter(Boolean).forEach((node) => observed.add(node));
+          // Minimized windows and cached pages can briefly report zero geometry.
+          // Preserve the last usable layout until ResizeObserver/visibilitychange
+          // schedules a measurement after the surface is visible again.
+          if (mainRect.width <= 0 || mainRect.height <= 0) return;
+          const paneRect = pane?.getBoundingClientRect();
           const panelRect = panel?.getBoundingClientRect();
-          const usableWidth = panelRect && panelRect.width > 180 && panelRect.left > mainRect.left
-            && panelRect.left < mainRect.right ? Math.round(panelRect.left - mainRect.left) : 0;
-          if (usableWidth > 300) {
+          const edge = paneRect?.width && paneRect.right < mainRect.right - 8 ? paneRect.right :
+            panelRect?.width > 180 && panelRect.left < mainRect.right ? panelRect.left : 0;
+          const usableWidth = edge > 0 ? Math.floor(edge - mainRect.left) : 0;
+          if (usableWidth > 0) {
             main.dataset.gemV31PanelOpen = 'true';
             const width = usableWidth + 'px';
             if (main.style.getPropertyValue('--gem-v31-usable-width') !== width) main.style.setProperty('--gem-v31-usable-width', width);
@@ -673,41 +761,20 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
             main.removeAttribute('data-gem-v31-panel-open');
             main.style.removeProperty('--gem-v31-usable-width');
           }
-          const scroller = main.dataset.codexthemesPage === 'conversation'
-            ? main.querySelector('.thread-scroll-container') : null;
-          const homeShell = main.dataset.codexthemesPage === 'home'
-            ? main.querySelector('.composer-surface-chrome')?.closest('[class*="thread-content-max-width"]') : null;
-          [main, panel, scroller, homeShell].filter(Boolean).forEach((node) => observed.add(node));
-          const footer = scroller?.querySelector(':scope > [data-thread-scroll-footer="true"]');
-          if (footer) {
-            // The native footer sits inside a reversed scroll container. Fix it to
-            // the viewport using the scroller's resize geometry so scrolling never
-            // waits for a JavaScript scroll event to move the composer back.
-            const rect = scroller.getBoundingClientRect();
-            const pixel = (value) => Math.round(value * 100) / 100 + 'px';
-            const geometry = {
-              '--gem-v31-footer-left': pixel(rect.left),
-              '--gem-v31-footer-width': pixel(rect.width),
-              '--gem-v31-footer-bottom': pixel(window.innerHeight - rect.bottom)
-            };
-            for (const [name, value] of Object.entries(geometry)) {
-              if (footer.style.getPropertyValue(name) !== value) footer.style.setProperty(name, value);
-            }
-          }
         }
-        enhanceV3(main, main.dataset.codexthemesPage);
+        enhanceV3(main, page, composer, layout);
         main.querySelectorAll('[data-gem-v31-home-intro],[data-gem-v31-animated-headline]').forEach(node => observed.add(node));
         // A cached page has no usable geometry until the shell shows it again.
         if (!main.getBoundingClientRect().width) return;
         if (config.themeId === 'gem-purple-stage-v3-1' && main.dataset.codexthemesPage === 'home') {
-          const shell = main.querySelector('[data-gem-v31-home-composer] .gem-v3-composer-shell');
+          const shell = layout.querySelector('[data-gem-v31-home-composer] .gem-v3-composer-shell');
           const cards = main.querySelector('.gem-v3-cards');
           if (shell && cards) {
             observed.add(cards);
             const mainRect = main.getBoundingClientRect();
             const shellRect = shell.getBoundingClientRect();
             const photoRect = main.querySelector('.gem-v31-home-polaroid')?.getBoundingClientRect();
-            const composerRect = main.querySelector('.composer-surface-chrome')?.getBoundingClientRect();
+            const composerRect = composer?.getBoundingClientRect();
             const photoBesideComposer = photoRect && composerRect && photoRect.left >= composerRect.right + 18;
             const compactGap = parseFloat(getComputedStyle(cards).getPropertyValue('--gem-shortcut-composer-gap')) || 24;
             const gap = photoBesideComposer ? Math.max(compactGap, Math.ceil(shellRect.top - photoRect.top + 12)) : compactGap;
@@ -731,8 +798,16 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
           main.removeAttribute('data-gem-v31-home-heading-hidden');
           main.style.removeProperty('--gem-v31-home-cards-bottom');
         }
-        const photo = main.querySelector('.gem-v31-home-polaroid') || main.querySelector('.gem-v3-conversation-composer-shell > .gem-v3-polaroid');
-        const composer = main.querySelector('.composer-surface-chrome');
+        const photo = main.querySelector('.gem-v31-home-polaroid') || composer?.parentElement?.querySelector(':scope > .gem-v3-polaroid');
+        if (main.dataset.codexthemesPage === 'conversation' && photo) {
+          const column = photo.parentElement;
+          observed.add(column);
+          const thread = column.closest('.thread-scroll-container');
+          // A short composer must not put the photo on top of the last message.
+          const room = thread ? thread.getBoundingClientRect().right - column.getBoundingClientRect().right : 0;
+          const gutter = room >= 122 ? 'outside' : 'compact';
+          if (main.dataset.gemV31PhotoGutter !== gutter) main.dataset.gemV31PhotoGutter = gutter;
+        } else main.removeAttribute('data-gem-v31-photo-gutter');
         if (photo && composer) {
           const a = photo.getBoundingClientRect();
           const obstacles = [composer, main.querySelector('.gem-v3-cards'), main.querySelector('[class~="group/home-suggestions"]')].filter(Boolean);
@@ -747,6 +822,7 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
       };
       const classify = () => {
         const observed = new Set();
+        if (config.themeId === 'gem-purple-stage-v3-1') syncDirectories();
         document.querySelectorAll('main[data-app-shell-main-surface], main.main-surface, main[class*="_MainContentSurface_"]').forEach((main) => classifyMain(main, observed));
         for (const node of state.layoutNodes) if (!observed.has(node)) state.layoutObserver.unobserve(node);
         for (const node of observed) if (!state.layoutNodes.has(node)) state.layoutObserver.observe(node);
@@ -754,6 +830,7 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
         state.sidebarPeek?.sync();
       };
       const state = { observer: undefined, layoutObserver: undefined, layoutNodes: new Set(), frame: 0, timerBased: true, css: config.css, revision: config.revision,
+        disposeDirectories() { for (const entry of directories.values()) entry.dispose(); directories.clear(); },
         sidebarPeek: config.themeId === 'gem-purple-stage-v3-1' ? (${installSidebarPeek.toString()})() : undefined };
       const schedule = () => {
         if (state.frame) return;
@@ -761,10 +838,16 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
         // route styling in sync when a window is shown again.
         state.frame = setTimeout(() => { state.frame = 0; classify(); }, document.visibilityState === 'hidden' ? 150 : 30);
       };
-      state.layoutObserver = new ResizeObserver(schedule);
+      state.layoutObserver = new ResizeObserver((entries) => {
+        // ResizeObserver runs before paint, including when a cached thread reappears.
+        for (const {target} of entries) {
+          if (target.classList.contains('thread-scroll-container')) anchorFooter(target);
+        }
+        schedule();
+      });
       state.observer = new MutationObserver(schedule);
       state.observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-pressed', 'data-state', 'data-app-shell-sidebar-open', 'data-slate-sidebar-peeking', 'data-composer-mode', 'data-composer-layout', 'data-expanded-composer', 'data-homepage-takeover', 'data-home-inline-preview'] });
+        attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-pressed', 'data-state', 'data-app-shell-sidebar-open', 'data-slate-sidebar-peeking', 'data-composer-mode', 'data-composer-layout', 'data-composer-rows', 'data-expanded-composer', 'data-composer-expanded', 'data-homepage-takeover', 'data-home-inline-preview'] });
       window.addEventListener('resize', schedule);
       document.addEventListener('visibilitychange', schedule);
       state.schedule = schedule;
@@ -780,9 +863,10 @@ export function runtimeSource(themeId: string, backgroundScope: string, css: str
   })();`;
 }
 
-const restoreSource = `(() => {
+export const restoreSource = `(() => {
   const state = globalThis.__codexThemesRuntime;
   state?.sidebarPeek?.dispose();
+  state?.disposeDirectories?.();
   if (state?.pendingInstall) document.removeEventListener('DOMContentLoaded', state.pendingInstall);
   if (state?.observer) state.observer.disconnect();
   if (state?.layoutObserver) state.layoutObserver.disconnect();
@@ -807,12 +891,16 @@ const restoreSource = `(() => {
   document.querySelectorAll('[data-gem-v31-home-heading],[data-gem-v31-home-composer],[data-gem-v31-polaroid-hidden]').forEach((node) => {
     node.removeAttribute('data-gem-v31-home-heading'); node.removeAttribute('data-gem-v31-home-composer'); node.removeAttribute('data-gem-v31-polaroid-hidden');
   });
-  document.querySelectorAll('main').forEach((node) => node.style.removeProperty('--gem-v31-home-cards-bottom'));
+  document.querySelectorAll('main').forEach((node) => {
+    node.style.removeProperty('--gem-v31-home-cards-bottom');
+    node.removeAttribute('data-gem-v31-photo-gutter');
+  });
   document.querySelectorAll('[data-gem-v31-home-intro],[data-gem-v31-animated-headline]').forEach((node) => {
     node.removeAttribute('data-gem-v31-home-intro'); node.removeAttribute('data-gem-v31-animated-headline');
     node.style.removeProperty('--gem-v31-headline-height');
   });
-  document.querySelectorAll('[data-thread-scroll-footer="true"]').forEach((node) => {
+  document.querySelectorAll('[data-thread-scroll-footer="true"],[data-gem-v31-footer-anchored],.thread-scroll-container > :has(> [data-thread-scroll-footer="true"])').forEach((node) => {
+    node.removeAttribute('data-gem-v31-footer-anchored');
     node.style.removeProperty('--gem-v31-scroll-offset');
     node.style.removeProperty('--gem-v31-footer-left');
     node.style.removeProperty('--gem-v31-footer-width');

@@ -13,10 +13,12 @@ export const layoutProbeSource = `(() => {
     }
     return true;
   };
-  const overlaps = (a, b) => visible(a) && visible(b) && (() => {
-    const x = a.getBoundingClientRect(), y = b.getBoundingClientRect();
-    return x.left < y.right - 1 && x.right > y.left + 1 && x.top < y.bottom - 1 && x.bottom > y.top + 1;
-  })();
+  const intersects = (x, y) => x.left < y.right - 1 && x.right > y.left + 1 &&
+    x.top < y.bottom - 1 && x.bottom > y.top + 1;
+  const overlaps = (a, b) => visible(a) && visible(b) && intersects(a.getBoundingClientRect(), b.getBoundingClientRect());
+  // Native popovers and the collapsed sidebar intentionally cover controls.
+  const overlay = '[class*="_suggestionMenu_"],[class^="suggestionMenu-"],[role="menu"],[role="listbox"],[role="dialog"],[role="tooltip"],[data-radix-popper-content-wrapper],aside:is([data-slate-sidebar-peeking="true"],[data-gem-v31-sidebar-peek="true"]) [data-slate-sidebar-content]';
+  const modal = [...document.querySelectorAll('[role="dialog"],dialog[open]')].some(visible);
   // The editor's full text can be taller than its native scrolling viewport.
   const clippedRect = node => {
     const r = node.getBoundingClientRect();
@@ -31,11 +33,16 @@ export const layoutProbeSource = `(() => {
   };
   const mains = [...document.querySelectorAll('main[data-app-shell-main-surface],main.main-surface,main[class*="_MainContentSurface_"]')];
   let searchInputs = 0, placeholders = 0, suggestionMenus = 0, homeActionBrowsers = 0, homeActionRows = 0, homeExpandedEditors = 0, sidebarPeeks = 0, sidebarActivityRows = 0, multilineComposers = 0, composerActionGroups = 0, homeShortcutGroups = 0, homeShortcutButtons = 0;
-  for (const row of document.querySelectorAll('aside.app-shell-left-panel .sidebar-item:has([data-thread-secondary-title])')) {
+  let threadFooters = 0, wrappedThreadFooters = 0, conversationTranscripts = 0, conversationEditors = 0;
+  let sidebarPullRequestRows = 0, responsiveComposers = 0, responsiveControlGroups = 0;
+  const expandedEditor = '[data-expanded-composer],[data-composer-expanded]:not([data-composer-expanded="false"])';
+  const pullRequestRow = '[class~="group/pr-row"] .sidebar-item:has(.line-clamp-2[data-tooltip-overflow-target])';
+  for (const row of document.querySelectorAll('aside.app-shell-left-panel .sidebar-item:has([data-thread-secondary-title]),aside.app-shell-left-panel ' + pullRequestRow)) {
     if (!visible(row) || row.closest('[inert]')) continue;
-    sidebarActivityRows++;
+    if (row.matches(pullRequestRow)) sidebarPullRequestRows++;
+    else sidebarActivityRows++;
     const bounds = row.getBoundingClientRect();
-    const content = row.querySelector('[data-thread-title-trigger]');
+    const content = row.querySelector('[data-thread-title-trigger],.line-clamp-2[data-tooltip-overflow-target]');
     const r = content?.getBoundingClientRect();
     if (row.scrollHeight > row.clientHeight + 1 || (r && (r.top < bounds.top - 1 || r.bottom > bounds.bottom + 1))) issues.push('sidebar-activity-content-overflows-row');
   }
@@ -55,28 +62,83 @@ export const layoutProbeSource = `(() => {
     const hit = document.elementFromPoint(r.left + r.width/2, r.top + r.height/2);
     if (!hit || (!drawer.contains(hit) && !hit.closest('[role="menu"],[role="dialog"],[role="listbox"]'))) issues.push('sidebar-peek-obstructed');
   }
-  for (const input of document.querySelectorAll('input.bg-transparent')) {
-    if (!visible(input) || !input.parentElement.classList.contains('border-primary-outline')) continue;
+  for (const input of document.querySelectorAll('.border-primary-outline > input.bg-transparent,.unified-search-surface > input,.unified-search-surface input[role="searchbox"]')) {
+    if (!visible(input)) continue;
     searchInputs++;
     if (parseFloat(getComputedStyle(input).borderTopWidth) > 0) issues.push('search-double-border');
     if (getComputedStyle(input).backgroundColor !== 'rgba(0, 0, 0, 0)') issues.push('search-opaque-inner-input');
   }
   for (const main of mains.filter(visible)) {
-    const composer = main.querySelector('.composer-surface-chrome');
-    for (const footer of main.querySelectorAll('.composer-surface-chrome [data-composer-footer-responsive][data-composer-layout="multiline"]')) {
+    const composer = [...main.querySelectorAll('.composer-surface-chrome')].find(visible);
+    // Check the native footer marker, independent of the theme's selector. Newer
+    // builds position its parent; a wrapper mismatch used to pass with no checks.
+    for (const scroller of main.querySelectorAll('.thread-scroll-container')) {
+      if (!visible(scroller) || !scroller.clientHeight) continue;
+      const bounds = scroller.getBoundingClientRect();
+      const footer = scroller.querySelector('[data-thread-scroll-footer="true"]');
+      const transcript = scroller.querySelector('[data-thread-find-target="conversation"],[data-rail-chat-transcript]');
+      if (visible(transcript)) conversationTranscripts++;
       if (!visible(footer)) continue;
-      multilineComposers++;
+      threadFooters++;
+      if (footer.parentElement !== scroller) wrappedThreadFooters++;
+      const area = footer.getBoundingClientRect();
+      if (Math.abs(area.bottom - bounds.bottom) > 2 || Math.abs(area.left - bounds.left) > 2 ||
+          Math.abs(area.right - bounds.right) > 2) issues.push('thread-footer-misaligned');
+      // Transcript content scrolls behind the fixed composer by design. Only
+      // judge the end of the transcript when the user has actually reached it.
+      const reversed = getComputedStyle(scroller).flexDirection === 'column-reverse';
+      const end = reversed ? 0 : scroller.scrollHeight - scroller.clientHeight;
+      if (visible(transcript) && Math.abs(scroller.scrollTop - end) <= 1 &&
+          !footer.querySelector(expandedEditor) && overlaps(transcript, footer)) {
+        issues.push('thread-end-obscured-by-footer');
+      }
+      for (const editor of footer.querySelectorAll('.composer-surface-chrome [contenteditable="true"]')) {
+        const body = editor.closest('[data-composer-body]') || editor.closest('.composer-surface-chrome');
+        if (!visible(body)) continue;
+        conversationEditors++;
+        const viewport = clippedRect(editor);
+        // Clipping a shifted composer to the scroller hides the very overflow
+        // we need to catch. Check its raw horizontal bounds independently.
+        const box = body.getBoundingClientRect();
+        if (!body.clientHeight || viewport.bottom <= viewport.top || viewport.right <= viewport.left) {
+          issues.push('conversation-editor-collapsed');
+        } else if (box.left < bounds.left - 1 || box.right > bounds.right + 1 ||
+                   viewport.left < bounds.left - 1 || viewport.right > bounds.right + 1 ||
+                   viewport.top < bounds.top - 1 || viewport.bottom > bounds.bottom + 1) {
+          issues.push('conversation-editor-outside-thread');
+        } else if (!modal && !editor.closest('[inert]')) {
+          const inset = Math.min(8, (viewport.right - viewport.left) / 2);
+          const y = (viewport.top + viewport.bottom) / 2;
+          for (const x of [viewport.left + inset, viewport.right - inset]) {
+            const hit = document.elementFromPoint(x,y);
+            if (!hit || (!body.contains(hit) && !hit.closest(overlay))) issues.push('conversation-editor-obstructed');
+          }
+        }
+      }
+    }
+    for (const footer of main.querySelectorAll('.composer-surface-chrome [data-composer-footer-responsive]')) {
+      if (!visible(footer)) continue;
+      const responsive = footer.dataset.composerRows === 'responsive';
+      if (responsive) responsiveComposers++;
+      else if (footer.dataset.composerRows === 'stacked' || footer.dataset.composerLayout === 'multiline') multilineComposers++;
+      else continue;
       const input = footer.querySelector('[data-composer-input]');
       const viewport = input && clippedRect(input);
       for (const group of footer.children) {
-        if (!group.classList.contains('bg-(--composer-layout-surface-background)') || !visible(group)) continue;
-        composerActionGroups++;
-        if (getComputedStyle(group).backgroundColor !== 'rgba(0, 0, 0, 0)') issues.push('multiline-composer-opaque-action-bar');
-        const controls = group.getBoundingClientRect();
-        if (viewport && viewport.bottom > controls.top + 1) issues.push('multiline-composer-controls-overlap-input');
+        if (responsive) {
+          if (!group.matches('[data-composer-leading-controls],[data-composer-trailing-controls]') || !visible(group)) continue;
+          responsiveControlGroups++;
+        } else {
+          if (!group.matches('[class~="bg-(--composer-layout-surface-background)"],.row-start-2') || !visible(group)) continue;
+          composerActionGroups++;
+          if (getComputedStyle(group).backgroundColor !== 'rgba(0, 0, 0, 0)') issues.push('multiline-composer-opaque-action-bar');
+        }
+        if (viewport && intersects(viewport, group.getBoundingClientRect())) {
+          issues.push(responsive ? 'responsive-composer-controls-overlap-input' : 'multiline-composer-controls-overlap-input');
+        }
       }
     }
-    const shell = main.querySelector('.gem-v3-composer-shell') || composer;
+    const shell = [...main.querySelectorAll('.gem-v3-composer-shell')].find(visible) || composer;
     if (overlaps(main.querySelector('.gem-v3-cards'), shell)) issues.push('home-cards-overlap-composer-controls');
     if (overlaps(main.querySelector('[data-gem-v31-home-heading]'), shell)) issues.push('home-heading-overlap-composer');
     const heading = [...main.querySelectorAll('.heading-xl')].find(visible);
@@ -85,6 +147,16 @@ export const layoutProbeSource = `(() => {
     if (overlaps(main.querySelector('[data-gem-v31-home-heading]'), main.querySelector('.gem-v3-cards'))) issues.push('home-heading-overlap-shortcuts');
     if (main.dataset.codexthemesPage === 'home') {
       const cards = main.querySelector('.gem-v3-cards');
+      const layout = [...main.querySelectorAll('[class~="group/home-composer-layout"]')].find(visible);
+      const pane = layout?.closest('[data-app-shell-main-pane]') || main;
+      if (layout && visible(layout.parentElement) &&
+          layout.parentElement.scrollWidth > layout.parentElement.clientWidth + 1 &&
+          getComputedStyle(layout.parentElement).overflowX === 'auto') issues.push('home-layout-horizontal-scroll');
+      for (const element of [cards,shell]) {
+        if (!visible(element) || !visible(pane)) continue;
+        const b = element.getBoundingClientRect(), p = pane.getBoundingClientRect();
+        if (b.left < p.left - 1 || b.right > p.right + 1) issues.push('home-controls-outside-pane');
+      }
       if (visible(cards)) {
         homeShortcutGroups++;
         const buttons = [...cards.querySelectorAll('button')];
@@ -101,15 +173,15 @@ export const layoutProbeSource = `(() => {
         }
       }
       const browser = main.dataset.gemV31HomeBrowser;
-      const nativeOptions = main.querySelector('[class~="group/home-suggestions-header"],[role="tabpanel"]');
-      const takeover = main.querySelector('[data-expanded-composer],[data-homepage-takeover],[data-home-inline-preview]');
+      const nativeOptions = layout && [...layout.querySelectorAll('[class~="group/home-suggestions-header"],[role="tabpanel"]')].find(visible);
+      const takeover = layout?.querySelector(expandedEditor + ',[data-homepage-takeover],[data-home-inline-preview]');
       if (visible(nativeOptions) && !takeover && !browser) issues.push('home-action-browser-unbounded');
       if (browser) {
         homeActionBrowsers++;
-        const panel = main.querySelector('.gem-v3-composer-shell');
-        const scroller = main.querySelector('[data-gem-v31-browser-scroll]');
-        const back = main.querySelector('.gem-v31-browser-back');
-        const bounds = main.getBoundingClientRect(), p = panel?.getBoundingClientRect();
+        const panel = layout?.querySelector('.gem-v3-composer-shell');
+        const scroller = panel?.querySelector('[data-gem-v31-browser-scroll]');
+        const back = panel?.querySelector('.gem-v31-browser-back');
+        const bounds = pane.getBoundingClientRect(), p = panel?.getBoundingClientRect();
         if (!visible(panel) || p.left < bounds.left-1 || p.right > bounds.right+1 || p.top < bounds.top-1 || p.bottom > bounds.bottom+1) issues.push('home-action-browser-outside-surface');
         if (!main.hasAttribute('data-gem-v31-browser-expanded') && (!visible(scroller) || scroller.clientHeight < 40 || !['auto','scroll'].includes(getComputedStyle(scroller).overflowY))) issues.push('home-action-browser-no-scroll-viewport');
         if (!visible(back)) issues.push('home-action-browser-no-return-control');
@@ -118,7 +190,8 @@ export const layoutProbeSource = `(() => {
           if (!hit || !back.contains(hit)) issues.push('home-action-return-obstructed');
         }
       }
-      for (const toggle of main.querySelectorAll('button[data-composer-expand-toggle][data-expanded-composer]')) {
+      for (const toggle of layout?.querySelectorAll('button[data-composer-expand-toggle]') || []) {
+        if (!toggle.closest(expandedEditor)) continue;
         homeExpandedEditors++;
         const r = toggle.getBoundingClientRect(), hit = document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
         if (!visible(toggle) || r.top < 0 || r.bottom > innerHeight || !hit || !toggle.contains(hit)) issues.push('home-expanded-editor-collapse-inaccessible');
@@ -129,7 +202,7 @@ export const layoutProbeSource = `(() => {
         const height = row.getBoundingClientRect().height;
         if (height < 40 || height > 100) issues.push('home-action-row-unreasonable-height');
       }
-      const editor = main.querySelector('.composer-surface-chrome [contenteditable="true"]');
+      const editor = composer?.querySelector('[contenteditable="true"]');
       const r = editor && clippedRect(editor);
       if (visible(editor) && (r.left < main.getBoundingClientRect().left - 1 || r.right > innerWidth + 1 || r.top < 0 || r.bottom > innerHeight + 1)) issues.push('home-editor-outside-viewport');
       for (const button of main.querySelectorAll('.gem-v3-cards button,[class~="group/home-suggestions"] button[data-composer-mode]')) {
@@ -138,8 +211,7 @@ export const layoutProbeSource = `(() => {
         const left=Math.max(0,b.left), right=Math.min(innerWidth,b.right), top=Math.max(0,b.top), bottom=Math.min(innerHeight,b.bottom);
         if (right-left < 4 || bottom-top < 4) continue;
         const hit = document.elementFromPoint((left+right)/2, (top+bottom)/2);
-        // Native popovers and the collapsed sidebar drawer cover underlying controls.
-        if (!hit || (!button.contains(hit) && !hit.closest('[class*="_suggestionMenu_"],[role="menu"],[role="listbox"],[role="dialog"],aside:is([data-slate-sidebar-peeking="true"],[data-gem-v31-sidebar-peek="true"]) [data-slate-sidebar-content]'))) issues.push('home-shortcut-obstructed');
+        if (!modal && (!hit || (!button.contains(hit) && !hit.closest(overlay)))) issues.push('home-shortcut-obstructed');
       }
     }
     for (const photo of main.querySelectorAll('.gem-v3-polaroid')) {
@@ -155,7 +227,7 @@ export const layoutProbeSource = `(() => {
     }
   }
   // Suggestions are portaled outside the native main surface in current builds.
-  for (const menu of document.querySelectorAll('[class*="_suggestionMenu_"]')) {
+  for (const menu of document.querySelectorAll('[class*="_suggestionMenu_"],[class^="suggestionMenu-"]')) {
     if (!visible(menu)) continue;
     suggestionMenus++;
     const r = menu.getBoundingClientRect();
@@ -165,6 +237,8 @@ export const layoutProbeSource = `(() => {
     }
   }
   return {issues: [...new Set(issues)], surfaces: mains.length, visibleSurfaces: mains.filter(visible).length,
+    threadFooters, wrappedThreadFooters, conversationTranscripts, conversationEditors,
+    sidebarPullRequestRows, responsiveComposers, responsiveControlGroups,
     searchInputs, placeholders, suggestionMenus, homeActionBrowsers, homeActionRows, homeExpandedEditors, sidebarPeeks, sidebarActivityRows, multilineComposers, composerActionGroups, homeShortcutGroups, homeShortcutButtons};
 })()`;
 

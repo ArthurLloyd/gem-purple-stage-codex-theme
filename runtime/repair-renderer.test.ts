@@ -45,3 +45,15 @@ test('empty hidden cached pages do not fail the page probe, but their drafts are
   const probe=runInNewContext(nativePageProbeSource,{document:{querySelectorAll:(s:string)=>s.includes('contenteditable')?[{textContent:'unsent draft'}]:[main]},getComputedStyle:()=>({visibility:'visible'})});
   assert.equal(probe.nativeContentReady,true);assert.equal(probe.visibleNativeSurfaces,0);assert.equal(probe.hasDraft,true);
 });
+test('an attachment-only or textarea draft prevents recovery from discarding it',async()=>{
+  const area={children:[],textContent:'',getBoundingClientRect:()=>({width:800}),closest:()=>null};
+  const main={...area,querySelector:()=>area};
+  for(const node of [{childElementCount:1},{files:{length:1}},{value:'draft'}]){
+    const document={querySelectorAll:(s:string)=>s.includes('contenteditable')?[]:s.includes('data-composer-attachments')?[node]:[main]};
+    const probe=runInNewContext(nativePageProbeSource,{document,getComputedStyle:()=>({visibility:'visible'})});
+    assert.equal(probe.hasDraft,true);
+    const {client,calls}=transport([probe]);
+    assert.equal((await repairEmptyRenderer(client,true,wait)).status,'blocked');
+    assert.equal(calls.includes('Page.reload'),false);
+  }
+});

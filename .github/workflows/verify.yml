@@ -26,6 +26,18 @@ jobs:
       - name: Home shortcut layout and artwork
         shell: powershell
         run: node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/test-home-cards.ts
+      - name: Desktop conversation and sidebar layout
+        shell: powershell
+        run: node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/test-desktop-surfaces.ts
+      - name: Home navigation and draft preservation
+        shell: powershell
+        run: node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/test-home-interactions.ts
+      - name: Hover drawer and keyboard navigation
+        shell: powershell
+        run: node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/test-sidebar-peek.ts
+      - name: Layout and contrast probe regression tests
+        shell: powershell
+        run: node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/test-qa-probes.ts
       - name: Build offline packages
         shell: powershell
         run: ./scripts/build-release.ps1

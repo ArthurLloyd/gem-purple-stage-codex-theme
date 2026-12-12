@@ -85,23 +85,36 @@ export const nativePageProbeSource = `(() => {
     return visible(area) && area.children.length === 0 && !area.textContent.trim();
   }).length;
   // Include cached editors: a reload replaces the whole renderer, not one tab.
-  const hasDraft = [...document.querySelectorAll('[contenteditable="true"]')].some(node => node.textContent.trim());
+  const hasDraft = [...document.querySelectorAll('[contenteditable="true"]')].some(node => node.textContent.trim()) ||
+    [...document.querySelectorAll('[data-composer-attachments], [data-composer-input] textarea, input[type="file"]')]
+      .some(node => node.childElementCount || node.files?.length || node.value?.trim());
   return {nativeContentReady:blankNativeSurfaces===0,blankNativeSurfaces,visibleNativeSurfaces:mains.length,hasDraft};
 })()`;
 
+// Shared by the injector and the independent status check. A newly shown
+// thread can have a hidden Home (or another thread) before it in DOM order.
+export function activeLayout(main: Element) {
+  const home = '[class~="group/home-composer-layout"]';
+  const thread = '[class~="group/thread-scroll-layout"]';
+  const layouts = [...main.querySelectorAll(home + ',' + thread + ',[data-settings-panel]')];
+  const node = layouts.find(n => n.getBoundingClientRect().width > 0 && getComputedStyle(n).visibility !== 'hidden')
+    || layouts.find(n => !n.closest('[hidden],[inert]')) || layouts[0];
+  return {node, page: node?.matches(home) ? 'home' : node?.matches(thread) ? 'conversation' : 'system'};
+}
+
 export const probeSource = `(() => {
+  const activeLayout=${activeLayout.toString()};
   const nativePage = ${nativePageProbeSource};
   const style=document.getElementById('codexthemes-runtime-style');
   const runtime=globalThis.__codexThemesRuntime;
   const mains=[...document.querySelectorAll('main[data-app-shell-main-surface], main.main-surface, main[class*="_MainContentSurface_"]')];
   const main=mains.find(node=>node.getBoundingClientRect().width>0) || mains[0];
-  const route=main?.querySelector('[data-settings-panel-slug]') ? 'settings' :
-    main?.querySelector('[class~="group/home-composer-layout"]') ? 'home' :
-    main?.querySelector('[class~="group/thread-scroll-layout"]') ? 'conversation' : 'auxiliary-or-system';
+  const page=main && activeLayout(main).page;
+  const route=page==='home'||page==='conversation' ? page :
+    main?.querySelector('[data-settings-panel],[data-settings-panel-slug]') ? 'settings' : 'auxiliary-or-system';
   let rules=0; try {rules=style?.sheet?.cssRules?.length || 0;} catch {}
   const surfaces=mains.map(node=>({page:node.dataset.codexthemesPage || null,visible:node.getBoundingClientRect().width>0,
-    classified:node.classList.contains('main-surface') && node.dataset.codexthemesPage===
-      (node.querySelector('[class~="group/home-composer-layout"]')?'home':node.querySelector('[class~="group/thread-scroll-layout"]')?'conversation':'system')}));
+    classified:node.classList.contains('main-surface') && node.dataset.codexthemesPage===activeLayout(node).page}));
   const surfacesReady=surfaces.every(node=>node.classified) &&
     mains.every(node=>[...node.querySelectorAll('[data-composer-surface-variant],[class*="_ComposerLayoutRoot_"]')].every(composer=>composer.classList.contains('composer-surface-chrome')));
   return {themeId:document.documentElement.dataset.codexthemesTheme || null,
